@@ -79,6 +79,10 @@ class SLlidarNode : public rclcpp::Node
         this->declare_parameter<std::string>("scan_mode",std::string());
         this->declare_parameter<float>("scan_frequency",10);
         
+        // mf parameters for limiting scan angle
+        this->declare_parameter<float>("angle_min_deg", -90.0f);
+        this->declare_parameter<float>("angle_max_deg",  90.0f);
+
         this->get_parameter_or<std::string>("channel_type", channel_type, "serial");
         this->get_parameter_or<std::string>("tcp_ip", tcp_ip, "192.168.0.7"); 
         this->get_parameter_or<int>("tcp_port", tcp_port, 20108);
@@ -90,6 +94,11 @@ class SLlidarNode : public rclcpp::Node
         this->get_parameter_or<bool>("inverted", inverted, false);
         this->get_parameter_or<bool>("angle_compensate", angle_compensate, false);
         this->get_parameter_or<std::string>("scan_mode", scan_mode, std::string());
+
+        // mf parameters for limiting scan angle
+        this->get_parameter_or<float>("angle_min_deg", angle_min_deg_, -90.0f);
+        this->get_parameter_or<float>("angle_max_deg", angle_max_deg_,  90.0f);
+        
         if(channel_type == "udp")
             this->get_parameter_or<float>("scan_frequency", scan_frequency, 20.0);
         else
@@ -198,6 +207,13 @@ class SLlidarNode : public rclcpp::Node
         return node.angle_z_q14 * 90.f / 16384.f;
     }
 
+
+    static float normalize_angle(float angle_deg) {
+        while (angle_deg > 180.0f) angle_deg -= 360.0f;
+        while (angle_deg <= -180.0f) angle_deg += 360.0f;
+        return angle_deg;
+    }
+
     void publish_scan(rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr& pub,
                   sl_lidar_response_measurement_node_hq_t *nodes,
                   size_t node_count, rclcpp::Time start,
@@ -226,28 +242,51 @@ class SLlidarNode : public rclcpp::Node
         scan_msg->scan_time = scan_time;
         scan_msg->time_increment = scan_time / (double)(node_count-1);
         scan_msg->range_min = 0.05;
-        scan_msg->range_max = max_distance;//8.0;
+        scan_msg->range_max = max_distance;
 
         scan_msg->intensities.resize(node_count);
         scan_msg->ranges.resize(node_count);
         bool reverse_data = (!inverted && reversed) || (inverted && !reversed);
+
+        //  각도를 -180~+180 범위로 생각해서 비교해야 하므로, min/max 파라미터도 정규화된 상태로 가정
+        // 예: angle_min_deg_ = -90.0, angle_max_deg_ = 90.0
+        const float keep_min_deg = angle_min_deg_;
+        const float keep_max_deg = angle_max_deg_;
+
         if (!reverse_data) {
             for (size_t i = 0; i < node_count; i++) {
-                float read_value = (float) nodes[i].dist_mm_q2/4.0f/1000;
-                if (read_value == 0.0)
+                float ang_deg = getAngle(nodes[i]);     // 0~360 raw angle
+                float ang_norm = normalize_angle(ang_deg); // -180 ~ +180 변환
+
+                float read_value = (float)nodes[i].dist_mm_q2 / 4.0f / 1000.0f;
+
+                // 정규화된 각도로 범위 체크
+                if (read_value == 0.0f ||
+                    ang_norm < keep_min_deg ||
+                    ang_norm > keep_max_deg) {
                     scan_msg->ranges[i] = std::numeric_limits<float>::infinity();
-                else
+                } else {
                     scan_msg->ranges[i] = read_value;
-                scan_msg->intensities[i] = (float) (nodes[i].quality >> 2);
+                }
+                scan_msg->intensities[i] = (float)(nodes[i].quality >> 2);
             }
         } else {
             for (size_t i = 0; i < node_count; i++) {
-                float read_value = (float)nodes[i].dist_mm_q2/4.0f/1000;
-                if (read_value == 0.0)
-                    scan_msg->ranges[node_count-1-i] = std::numeric_limits<float>::infinity();
-                else
-                    scan_msg->ranges[node_count-1-i] = read_value;
-                scan_msg->intensities[node_count-1-i] = (float) (nodes[i].quality >> 2);
+                float ang_deg = getAngle(nodes[i]);
+                float ang_norm = normalize_angle(ang_deg); // -180 ~ +180 변환
+
+                float read_value = (float)nodes[i].dist_mm_q2 / 4.0f / 1000.0f;
+                size_t idx = node_count - 1 - i;
+
+                //  정규화된 각도로 범위 체크
+                if (read_value == 0.0f ||
+                    ang_norm < keep_min_deg ||
+                    ang_norm > keep_max_deg) {
+                    scan_msg->ranges[idx] = std::numeric_limits<float>::infinity();
+                } else {
+                    scan_msg->ranges[idx] = read_value;
+                }
+                scan_msg->intensities[idx] = (float)(nodes[i].quality >> 2);
             }
         }
 
@@ -461,7 +500,11 @@ public:
     std::string scan_mode;
     float scan_frequency;
 
-    ILidarDriver * drv;    
+    ILidarDriver * drv;   
+    
+    // mf parameters for limiting scan angle
+    float angle_min_deg_ = -90.0f;  // 기본 전면 180도
+    float angle_max_deg_ =  90.0f;
 };
 
 void ExitHandler(int sig)
